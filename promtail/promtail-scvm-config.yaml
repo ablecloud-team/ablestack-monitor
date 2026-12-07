@@ -1,0 +1,112 @@
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://ccvm:3100/loki/api/v1/push
+
+scrape_configs:
+  # =========================
+  # job1: /var/log/messages (SCVM)
+  # =========================
+  - job_name: job1
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: "${HOSTNAME}"
+          __path__: /var/log/messages
+          stream: stdout
+    pipeline_stages: &universal_pipeline
+      # -------------------------
+      # 멀티라인 처리
+      # -------------------------
+      - multiline:
+          firstline: '^\S'
+
+      # -------------------------
+      # [추출 단계] - 순서는 상관없음 (변수 담기)
+      # -------------------------
+
+      # 1. Key-Value 패턴 (level=info)
+      - regex:
+          expression: 'level="?(?P<_lvl_kv>[a-zA-Z]+)"?'
+
+      # 2. [예외처리] SCVM udev 라이브러리 로딩 에러 (비치명 로그)
+      #    로그: stderr: /usr/sbin/udevadm: error while loading shared libraries: libsystemd-shared-252.so ...
+      - regex:
+          expression: 'udevadm: error while loading shared libraries: (?P<_lvl_noncrit_udev>libsystemd-shared-252\.so)'
+
+      # 3. Ceph 스타일 레벨 표기 (log [WRN] :)
+      - regex:
+          expression: 'log(?:_channel\([^)]+\))?\s+log\s*\[(?P<_lvl_ceph>ERR|WRN|INF|DBG|TRC)\]\s*:'
+
+      # 4. 대괄호 패턴 (개선됨)
+      #    기존: [WARNING] 만 매칭
+      #    변경: [cephadm WARNING cephadm.serve] 처럼 괄호 안에 섞여 있어도 매칭
+      - regex:
+          expression: '\[.*?\b(?P<_lvl_bracket>TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|ERR|WRN|INF|DBG|TRC)\b.*?\]'
+
+      # 5. 키워드 기반 에러/워닝 감지 (최후의 수단)
+      - regex:
+          expression: '.*\b(?P<_lvl_key_err>[Ee][Rr][Rr][Oo][Rr]|[Ff][Aa][Ii][Ll]|[Pp][Aa][Nn][Ii][Cc])\b'
+      - regex:
+          expression: '.*\b(?P<_lvl_key_warn>[Ww][Aa][Rr][Nn](?:[Ii][Nn][Gg])?)\b'
+
+      # -------------------------
+      # [결정 및 표준화 단계] - 순서가 매우 중요!
+      # -------------------------
+      - template:
+          source: detected_level
+          template: |
+            {{- if ._lvl_kv -}}
+              {{- if or (eq ._lvl_kv "err") (eq ._lvl_kv "error") (eq ._lvl_kv "ERROR") -}}ERROR
+              {{- else if or (eq ._lvl_kv "warn") (eq ._lvl_kv "warning") (eq ._lvl_kv "WARN") -}}WARN
+              {{- else if or (eq ._lvl_kv "info") (eq ._lvl_kv "INFO") -}}INFO
+              {{- else if or (eq ._lvl_kv "debug") (eq ._lvl_kv "DEBUG") -}}DEBUG
+              {{- else -}}UNKNOWN{{- end -}}
+
+            {{- /* 1순위 예외: udev 에러는 명시적으로 WARN 강등 */ -}}
+            {{- else if ._lvl_noncrit_udev -}}WARN
+
+            {{- /* 2순위 명시적 구조: Ceph [WRN] (여기가 키워드보다 먼저 와야 함) */ -}}
+            {{- else if ._lvl_ceph -}}
+              {{- if eq ._lvl_ceph "ERR" -}}ERROR
+              {{- else if eq ._lvl_ceph "WRN" -}}WARN
+              {{- else if eq ._lvl_ceph "INF" -}}INFO
+              {{- else if eq ._lvl_ceph "DBG" -}}DEBUG
+              {{- else if eq ._lvl_ceph "TRC" -}}TRACE
+              {{- else -}}{{ ._lvl_ceph }}{{- end -}}
+
+            {{- /* 3순위 명시적 구조: 대괄호 [WARNING] */ -}}
+            {{- else if ._lvl_bracket -}}
+              {{- if or (eq ._lvl_bracket "ERR") (eq ._lvl_bracket "ERROR") (eq ._lvl_bracket "FATAL") (eq ._lvl_bracket "FAIL") -}}ERROR
+              {{- else if or (eq ._lvl_bracket "WRN") (eq ._lvl_bracket "WARN") (eq ._lvl_bracket "WARNING") -}}WARN
+              {{- else if or (eq ._lvl_bracket "INF") (eq ._lvl_bracket "INFO") -}}INFO
+              {{- else if or (eq ._lvl_bracket "DBG") (eq ._lvl_bracket "DEBUG") (eq ._lvl_bracket "TRC") (eq ._lvl_bracket "TRACE") -}}DEBUG
+              {{- else -}}UNKNOWN{{- end -}}
+
+            {{- /* 4순위 최후수단: 단순 키워드 검색 (여기에 있어야 함) */ -}}
+            {{- else if ._lvl_key_err -}}ERROR
+            {{- else if ._lvl_key_warn -}}WARN
+
+            {{- else -}}UNKNOWN{{- end -}}
+
+      - labels:
+          detected_level:
+
+  # =========================
+  # job2: /var/log/ceph/*/ceph-volume.log (SCVM)
+  # =========================
+  - job_name: job2
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: "${HOSTNAME}"
+          __path__: /var/log/ceph/*/ceph-volume.log
+          stream: stdout
+    pipeline_stages: *universal_pipeline
