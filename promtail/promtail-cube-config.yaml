@@ -1,0 +1,59 @@
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://ccvm:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: ablecube
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: "${HOSTNAME}"
+          __path__: /var/log/messages
+          stream: stdout
+    pipeline_stages:
+      - multiline:
+          firstline: '^\S'
+
+      # 1. Key-Value 패턴 (level=info)
+      - regex:
+          expression: 'level="?(?P<_lvl_kv>[a-zA-Z]+)"?'
+
+      # 2. 대괄호
+      - regex:
+          expression: '\[\s*(?P<_lvl_bracket>TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|ERR|WRN|INF|DBG|TRC)\s*\]'
+
+      # 3. 키워드
+      - regex:
+          expression: '.*\b(?P<_lvl_key_err>[Ee][Rr][Rr][Oo][Rr]|[Ff][Aa][Ii][Ll]|[Pp][Aa][Nn][Ii][Cc])\b'
+      - regex:
+          expression: '.*\b(?P<_lvl_key_warn>[Ww][Aa][Rr][Nn](?:[Ii][Nn][Gg])?)\b'
+
+      # [결정 및 표준화]
+      - template:
+          source: detected_level
+          template: |
+            {{- if ._lvl_kv -}}
+              {{- if or (eq ._lvl_kv "err") (eq ._lvl_kv "error") (eq ._lvl_kv "ERROR") -}}ERROR
+              {{- else if or (eq ._lvl_kv "warn") (eq ._lvl_kv "warning") (eq ._lvl_kv "WARN") -}}WARN
+              {{- else if or (eq ._lvl_kv "info") (eq ._lvl_kv "INFO") -}}INFO
+              {{- else if or (eq ._lvl_kv "debug") (eq ._lvl_kv "DEBUG") -}}DEBUG
+              {{- else -}}UNKNOWN{{- end -}}
+            {{- else if ._lvl_key_err -}}ERROR
+            {{- else if ._lvl_key_warn -}}WARN
+            {{- else if ._lvl_bracket -}}
+              {{- if or (eq ._lvl_bracket "ERR") (eq ._lvl_bracket "ERROR") (eq ._lvl_bracket "FATAL") (eq ._lvl_bracket "FAIL") -}}ERROR
+              {{- else if or (eq ._lvl_bracket "WRN") (eq ._lvl_bracket "WARN") (eq ._lvl_bracket "WARNING") -}}WARN
+              {{- else if or (eq ._lvl_bracket "INF") (eq ._lvl_bracket "INFO") -}}INFO
+              {{- else if or (eq ._lvl_bracket "DBG") (eq ._lvl_bracket "DEBUG") (eq ._lvl_bracket "TRC") (eq ._lvl_bracket "TRACE") -}}DEBUG
+              {{- else -}}UNKNOWN{{- end -}}
+            {{- else -}}UNKNOWN{{- end -}}
+
+      - labels:
+          detected_level:

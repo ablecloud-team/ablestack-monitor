@@ -24,6 +24,7 @@ from sh import ssh
 from sh import python3
 from sh import Command
 from sh import ErrorReturnCode
+from wall_release import write_wall_release
 
 # prometheus에서 수집하는 exporter 및 서비스 포트
 wall_prometheus_port = ":3001"
@@ -52,6 +53,13 @@ def logWallError(action, error, detail=""):
     if detail:
         prefix += f" {detail}"
     sys.stderr.write(f"{prefix}: {type(error).__name__}: {message}\n")
+
+def configWallRelease():
+    try:
+        write_wall_release()
+    except Exception as e:
+        # Branding must not fail deployment or overwrite the last valid release on read failure.
+        logWallError("release-warning", e)
 
 '''
 함수명 : parseArgs
@@ -642,6 +650,7 @@ def main():
 
                 json.loads(sh.python3("/usr/share/ablestack/ablestack-wall/python/config_loki.py","config", "--ccvm", args.ccvm, "--cube", args.cube, "--scvm", args.scvm))
 
+                configWallRelease()
                 ret = createReturn(code=200, val="success wall configuration")
                 print(json.dumps(json.loads(ret), indent=4))
             except Exception as e:
@@ -660,6 +669,7 @@ def main():
 
                 configLokiPromtail(args.ccvm, args.cube)
 
+                configWallRelease()
                 systemctl('stop', "grafana-server")
 
                 systemctl('enable', '--now', "blackbox-exporter")
@@ -705,6 +715,7 @@ def main():
             systemctl('restart', 'prometheus')
 
             netdive_warning = updateNetdive(args.ccvm, args.cube)
+            configWallRelease()
             if netdive_warning:
                 ret = createReturn(code=200, val="success wall update. warning: " + netdive_warning)
             else:

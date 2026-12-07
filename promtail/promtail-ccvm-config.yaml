@@ -1,0 +1,91 @@
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://ccvm:3100/loki/api/v1/push
+
+scrape_configs:
+  # ------------------------- job1: CloudStack 앱 로그 -------------------------
+  - job_name: job1
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: ccvm
+          __path__: /var/log/cloudstack/management/management-server.log
+          stream: stdout
+    pipeline_stages:
+      - multiline:
+          firstline: '^\d{4}-\d{2}-\d{2}'
+      - regex:
+          expression: '^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}[,.]\d{3}\s+(?P<detected_level>[A-Z]+)'
+      - template:
+          source: detected_level
+          template: '{{ if eq .Value "WARNING" }}WARN{{ else }}{{ .Value }}{{ end }}'
+      - labels:
+          detected_level:
+
+  # ------------------------- job2: Syslog (/var/log/messages) -------------------------
+  - job_name: job2
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: ccvm
+          __path__: /var/log/messages
+          stream: stdout
+    pipeline_stages:
+      - multiline:
+          firstline: '^\S'
+
+      # [추출]
+      # 1. Key-Value 패턴 (level=info 또는 level="info") <-- 추가된 부분
+      - regex:
+          expression: 'level="?(?P<_lvl_kv>[a-zA-Z]+)"?'
+
+      # 2. Syslog 헤더
+      - regex:
+          expression: '^\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+[\w\.-]+\s+(?P<_lvl_syslog>[a-zA-Z0-9]+)\['
+
+      # 3. 대괄호 패턴
+      - regex:
+          expression: '\[\s*(?P<_lvl_bracket>TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|ERR|WRN|INF|DBG|TRC)\s*\]'
+
+      # 4. 키워드 (에러/워닝만)
+      - regex:
+          expression: '.*\b(?P<_lvl_key_err>[Ee][Rr][Rr][Oo][Rr]|[Ff][Aa][Ii][Ll]|[Pp][Aa][Nn][Ii][Cc]|[Cc][Rr][Ii][Tt][Ii][Cc][Aa][Ll])\b'
+      - regex:
+          expression: '.*\b(?P<_lvl_key_warn>[Ww][Aa][Rr][Nn](?:[Ii][Nn][Gg])?)\b'
+
+      # [결정 및 표준화]
+      - template:
+          source: detected_level
+          template: |
+            {{- if ._lvl_kv -}}
+              {{- if or (eq ._lvl_kv "err") (eq ._lvl_kv "error") (eq ._lvl_kv "ERROR") -}}ERROR
+              {{- else if or (eq ._lvl_kv "warn") (eq ._lvl_kv "warning") (eq ._lvl_kv "WARN") -}}WARN
+              {{- else if or (eq ._lvl_kv "info") (eq ._lvl_kv "INFO") -}}INFO
+              {{- else if or (eq ._lvl_kv "debug") (eq ._lvl_kv "DEBUG") -}}DEBUG
+              {{- else -}}UNKNOWN{{- end -}}
+            {{- else if ._lvl_key_err -}}ERROR
+            {{- else if ._lvl_key_warn -}}WARN
+            {{- else if ._lvl_bracket -}}
+              {{- if or (eq ._lvl_bracket "ERR") (eq ._lvl_bracket "ERROR") (eq ._lvl_bracket "FATAL") (eq ._lvl_bracket "FAIL") -}}ERROR
+              {{- else if or (eq ._lvl_bracket "WRN") (eq ._lvl_bracket "WARN") (eq ._lvl_bracket "WARNING") -}}WARN
+              {{- else if or (eq ._lvl_bracket "INF") (eq ._lvl_bracket "INFO") -}}INFO
+              {{- else if or (eq ._lvl_bracket "DBG") (eq ._lvl_bracket "DEBUG") (eq ._lvl_bracket "TRC") (eq ._lvl_bracket "TRACE") -}}DEBUG
+              {{- else -}}UNKNOWN{{- end -}}
+            {{- else if ._lvl_syslog -}}
+              {{- if or (eq ._lvl_syslog "ERR") (eq ._lvl_syslog "ERROR") -}}ERROR
+              {{- else if or (eq ._lvl_syslog "WRN") (eq ._lvl_syslog "WARN") (eq ._lvl_syslog "WARNING") -}}WARN
+              {{- else if or (eq ._lvl_syslog "INF") (eq ._lvl_syslog "INFO") -}}INFO
+              {{- else if or (eq ._lvl_syslog "DBG") (eq ._lvl_syslog "DEBUG") -}}DEBUG
+              {{- else -}}UNKNOWN{{- end -}}
+            {{- else -}}UNKNOWN{{- end -}}
+
+      - labels:
+          detected_level:
